@@ -27,14 +27,12 @@ fmt:              ## Format code using black & isort.
 
 .PHONY: lint
 lint:             ## Run pep8, black, mypy linters.
-	$(ENV_PREFIX)uv run ruff check --fix src/ tests/
+	uvx ruff check src tests
 
 .PHONY: test
 test: lint        ## Run tests and generate coverage report.
 	set -e
-	$(ENV_PREFIX)uv run pytest -v -x --cov-config .coveragerc --cov=src -l --tb=short --maxfail=1 tests/
-	$(ENV_PREFIX)uv run coverage xml
-	$(ENV_PREFIX)uv run coverage html
+	uv run --with pytest-cov pytest -ra --cov=simpler_flash --cov-report=term-missing --cov-report=xml --cov-report=html
 
 .PHONY: watch
 watch:            ## Run tests on every change.

@@ -1,5 +1,3 @@
-import os
-import sys
 from collections.abc import Callable
 from functools import partial
 
@@ -8,10 +6,9 @@ from torch import Tensor, nn
 from torch.nn.init import trunc_normal_
 from torchvision.ops import StochasticDepth
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(os.path.dirname(SCRIPT_DIR))
-
-from . import MHA, Block, Mlp  # noqa: E402
+from .block import Block
+from .mha import MHA
+from .mlp import Mlp
 
 try:
     from .layer_norm import layer_norm_fn

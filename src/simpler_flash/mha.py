@@ -1,12 +1,12 @@
 # Copyright (c) 2023, Tri Dao.
 
-import math
 from functools import partial
 from typing import Any
 
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
+from torch.utils.checkpoint import checkpoint
 
 try:
     from adasplash import adasplash
@@ -19,10 +19,7 @@ try:
     from .hyper_attention import HyperAttention
 
     # from .og_flashsoftpick import parallel_softpick_attn
-except ModuleNotFoundError as e:
-    print(e)
-    print("FlashAttention is not installed, not using it..")
-    # raise ValueError("FlashAttention is not installed, not using it..") from e
+except ModuleNotFoundError:
     flash_attn_kvpacked_func = None
     flash_attn_qkvpacked_func = None
     flash_pick_attn_qkvpacked_func = None
@@ -295,116 +292,62 @@ class SelfAttention(nn.Module):
             qkv: The tensor containing the query, key, and value. (B, S, 3, H, D)
             causal: if passed, will override self.causal
         """
-        causal = self.causal if causal is None else causal
         q, k, v = qkv.transpose(1, 3).unbind(dim=2)
+        return self._attend(q, k, v, causal, bias, alpha)
+
+    def _attend(self, q, k, v, causal, bias, alpha):
+        """Attend over keys in (batch, heads, tokens, features) layout."""
+        causal = self.causal if causal is None else causal
+        if bias is not None:
+            if bias.ndim == 3:  # Per-example bias shared by all heads.
+                bias = bias.unsqueeze(1)
+            if bias.dtype != torch.bool:
+                bias = bias.to(q.dtype)
         if self.adasplash:
             if adasplash is None:
                 raise ValueError("adasplash is not installed, cannot use it")
-            output = adasplash(
-                q, k, v, alpha=alpha, niter=10, is_causal=causal, varlen=False
+            output = adasplash(q, k, v, alpha=alpha, niter=10, is_causal=causal)
+        elif self.softpick:
+            scale = (
+                self.softmax_scale
+                if self.softmax_scale is not None
+                else q.size(-1) ** -0.5
             )
-
-        if not self.softpick:
+            scores = (q @ k.transpose(-1, -2)) * scale
             if bias is not None:
-                bias = bias.unsqueeze(1).expand(
-                    bias.shape[0], k.shape[1], bias.shape[1], bias.shape[2]
+                scores = (
+                    scores.masked_fill(~bias, -torch.inf)
+                    if bias.dtype == torch.bool
+                    else scores + bias
                 )
-            output = nn.functional.scaled_dot_product_attention(
-                q, k, v, dropout_p=self.dropout, is_causal=causal, attn_mask=bias
-            )
-            output = output.transpose(1, 2)
-        else:
-            softmax_scale = self.softmax_scale or 1.0 / math.sqrt(q.shape[-1])
-            _, seqlen = qkv.shape[0], qkv.shape[1]
-            scores = torch.einsum("bthd,bshd->bhts", q, k * softmax_scale)
-            if bias is not None:
-                # TD [2022-09-30]: Adding is faster than masked_fill_ (idk why, just better kernel I guess)
-                scores = scores + bias
             if causal:
-                # "triu_tril_cuda_template" not implemented for 'BFloat16'
-                # So we have to construct the mask in float
-                causal_mask = torch.triu(
-                    torch.full((seqlen, seqlen), -10000.0, device=scores.device), 1
-                )
-                # TD [2022-09-30]: Adding is faster than masked_fill_ (idk why, just better kernel I guess)
-                scores = scores + causal_mask.to(dtype=scores.dtype)
-            attention = softpick(scores, dim=-1)
-            attention_drop = self.drop(attention)
-            output = torch.einsum("bhts,bshd->bhtd", attention_drop, v)
-        return output
+                future = torch.ones(
+                    scores.shape[-2:], device=q.device, dtype=torch.bool
+                ).triu(1)
+                scores = scores.masked_fill(future, -torch.inf)
+            output = self.drop(softpick(scores)) @ v
+        else:
+            output = nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=causal,
+                attn_mask=bias,
+                scale=self.softmax_scale,
+            )
+        return output.transpose(1, 2)
 
 
-class CrossAttention(nn.Module):
-    """Implement the scaled dot product attention with softmax.
-
-    Args
-        softmax_scale: The temperature to use for the softmax attention. Default to 1/sqrt(d_keys) where d_keys is computed at runtime
-        attention_dropout: The dropout rate to apply to the attention. default to 0.0.
-    """
-
-    def __init__(
-        self,
-        causal=False,
-        softmax_scale=None,
-        attention_dropout=0.0,
-        softpick: bool = False,
-        adasplash: bool = False,
-    ):
-        super().__init__()
-        self.causal = causal
-        self.softmax_scale = softmax_scale
-        self.dropout = attention_dropout
-        self.drop = nn.Dropout(attention_dropout)
-        self.softpick = softpick
-        self.adasplash = adasplash
+class CrossAttention(SelfAttention):
+    """Scaled dot-product attention over a separate key/value sequence."""
 
     def forward(self, q, kv, causal=None, bias=None, alpha=1.5):
-        """Implements the multihead softmax attention.
-
-        Args
-            q: The tensor containing the query. (B, Sq, H, D)
-            kv: The tensor containing the key and value. (B, Sk, 2, H_k, D)
-            causal: if passed, will override self.causal
-        """
-        batch_size, seqlen_q = q.shape[0], q.shape[1]
-        causal = self.causal if causal is None else causal
-        if bias is not None:
-            print("wont use bias for cross attention..")
+        """Accept (B, Sq, H, D) queries and (B, Sk, 2, Hkv, D) keys/values."""
         if kv.shape[3] != q.shape[2]:  # MQA/GQA
             kv = repeat(kv, "... hkv d -> ... (hkv g) d", g=q.shape[2] // kv.shape[3])
         k, v = kv.transpose(1, 3).unbind(dim=2)
-        q = q.transpose(1, 2)
-        if self.adasplash:
-            if adasplash is None:
-                raise ValueError("adasplash is not installed, cannot use it")
-            output = adasplash(
-                q, k, v, alpha=alpha, niter=10, is_causal=causal, varlen=False
-            )
-        if not self.softpick:
-            output = nn.functional.scaled_dot_product_attention(
-                q, k, v, dropout_p=self.dropout, is_causal=causal
-            )
-            output = output.transpose(1, 2)
-        else:
-            assert kv.shape[0] == batch_size and kv.shape[4] == q.shape[3]
-            seqlen_k = kv.shape[1]
-            softmax_scale = self.softmax_scale or 1.0 / math.sqrt(q.shape[-1])
-            scores = torch.einsum("bthd,bshd->bhts", q, k * softmax_scale)
-            if bias is not None:
-                scores = scores + bias
-            if causal:
-                # causal mask needs to take into account the difference between seqlen_q and seqlen_k
-                row_idx = rearrange(
-                    torch.arange(seqlen_q, device=q.device, dtype=torch.long),
-                    "s -> s 1",
-                )
-                col_idx = torch.arange(seqlen_k, device=kv.device, dtype=torch.long)
-                causal_mask = col_idx > row_idx - seqlen_q
-                scores = scores.masked_fill(causal_mask, -10000.0)
-            attention = softpick(scores, dim=-1)
-            attention_drop = self.drop(attention)
-            output = torch.einsum("bhts,bshd->bhtd", attention_drop, v)
-        return output
+        return self._attend(q.transpose(1, 2), k, v, causal, bias, alpha)
 
 
 class LinearResidual(nn.Linear):
@@ -446,7 +389,7 @@ def _update_kv_cache(kv, inference_params, layer_idx):
 def softpick(x, dim=-1, eps=1e-6):
     # softpick function: relu(exp(x)-1) / sum(abs(exp(x)-1))
     # numerically stable version
-    x_m = torch.max(x, dim=dim, keepdim=True).values
+    x_m = torch.max(x, dim=dim, keepdim=True).values.clamp_min(0)
     x_m_e_m = torch.exp(-x_m)
     x_e_1 = torch.exp(x - x_m) - x_m_e_m
     r_x_e_1 = nn.functional.relu(x_e_1)
@@ -574,20 +517,18 @@ class MHA(nn.Module):
 
         self.num_heads = num_heads
         self.num_heads_kv = num_heads_kv if num_heads_kv is not None else num_heads
-        assert (
-            self.num_heads % self.num_heads_kv == 0
-        ), "num_heads must be divisible by num_heads_kv"
-        assert (
-            self.embed_dim % num_heads == 0
-        ), "embed_dim must be divisible by num_heads"
+        assert self.num_heads % self.num_heads_kv == 0, (
+            "num_heads must be divisible by num_heads_kv"
+        )
+        assert self.embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
         self.head_dim = self.embed_dim // num_heads
         qkv_dim = self.head_dim * (self.num_heads + 2 * self.num_heads_kv)
         kv_dim = 2 * self.head_dim * self.num_heads_kv
 
         if self.rotary_emb_dim > 0:
-            assert (
-                not cross_attn
-            ), "MHA with rotary embedding does not support cross-attention yet"
+            assert not cross_attn, (
+                "MHA with rotary embedding does not support cross-attention yet"
+            )
             assert RotaryEmbedding is not None, "rotary_emb is not installed"
             self.rotary_emb = RotaryEmbedding(
                 self.rotary_emb_dim,
@@ -650,9 +591,7 @@ class MHA(nn.Module):
             )
 
         if not self.cross_attn:
-            self.Wqkv = wqkv_cls(
-                embed_dim, qkv_dim, bias=qkv_proj_bias, **factory_kwargs
-            )
+            self.Wqkv = wqkv_cls(embed_dim, qkv_dim, bias=qkv_proj_bias, **factory_kwargs)
         else:
             self.Wq = linear_cls(
                 embed_dim, embed_dim, bias=qkv_proj_bias, **factory_kwargs
@@ -704,9 +643,9 @@ class MHA(nn.Module):
     def _update_kv_cache(self, kv, inference_params):
         """kv: (batch_size, seqlen, 2, nheads, head_dim) or (batch_size, 1, 2, nheads, head_dim)"""
         assert not self.dwconv, "Generation does not support dwconv yet"
-        assert (
-            self.layer_idx is not None
-        ), "Generation requires layer_idx in the constructor"
+        assert self.layer_idx is not None, (
+            "Generation requires layer_idx in the constructor"
+        )
         return _update_kv_cache(kv, inference_params, self.layer_idx)
 
     def _apply_rotary_update_kvcache_attention(self, q, kv, inference_params):
@@ -832,7 +771,21 @@ class MHA(nn.Module):
         if key_padding_mask is not None:
             assert cu_seqlens is None
             assert max_seqlen is None
-            assert not self.attn_type == "flash"
+            if self.attn_type not in ("normal", "criss-cross", "softpick"):
+                raise ValueError("Padding masks require normal or criss-cross attention")
+        if key_padding_mask is not None and self.attn_type != "criss-cross":
+            keep = key_padding_mask[:, None, None, :]
+            bias = kwargs.get("bias")
+            if bias is None:
+                kwargs["bias"] = keep
+            else:
+                if bias.ndim == 3:
+                    bias = bias.unsqueeze(1)
+                kwargs["bias"] = (
+                    bias & keep
+                    if bias.dtype == torch.bool
+                    else bias.masked_fill(~keep, -torch.inf)
+                )
         if inference_params is not None:
             assert key_padding_mask is None
             assert cu_seqlens is None and max_seqlen is None
@@ -882,8 +835,8 @@ class MHA(nn.Module):
                     if not self.checkpointing:
                         context = self.inner_attn(qkv, **kwargs)
                     else:
-                        context = torch.utils.checkpoint.checkpoint(
-                            self.inner_attn, qkv
+                        context = checkpoint(
+                            self.inner_attn, qkv, use_reentrant=False, **kwargs
                         )
                 else:
                     context = self._update_kvcache_attention(
@@ -923,9 +876,7 @@ class MHA(nn.Module):
                         d=self.head_dim,
                     )
             q = rearrange(q, "... (h d) -> ... h d", d=self.head_dim)
-            kv = rearrange(
-                kv, "... (two hkv d) -> ... two hkv d", two=2, d=self.head_dim
-            )
+            kv = rearrange(kv, "... (two hkv d) -> ... two hkv d", two=2, d=self.head_dim)
             if self.dwconv:
                 q = rearrange(
                     self.dwconv_q(rearrange(q, "b s d -> b d s"))[..., :-2],
@@ -954,25 +905,29 @@ class MHA(nn.Module):
                     q, kv = self.rotary_emb(
                         q, kv, seqlen_offset=seqlen_offset, max_seqlen=rotary_max_seqlen
                     )
-                if "bias" in kwargs:
-                    kwargs.pop("bias")
                 if inference_params is None:
-                    if not self.checkpointing:
-                        if self.attn_type == "criss-cross":
-                            cc_context = self.inner_criss_cross_attn(cc_q, kv, **kwargs)
-                        context = self.inner_cross_attn(
+                    if self.attn_type == "criss-cross":
+                        # A token-to-token bias does not apply to sketch queries.
+                        kwargs.pop("bias", None)
+                        if key_padding_mask is not None:
+                            kwargs["bias"] = key_padding_mask[:, None, None, :]
+                        cc_context = self.inner_criss_cross_attn(cc_q, kv, **kwargs)
+                        kwargs.pop("bias", None)
+                        kv_input = cc_kv
+                    else:
+                        kv_input = kv
+                    if self.attn_type == "flash":
+                        kwargs.pop("bias", None)
+                    if self.checkpointing:
+                        context = checkpoint(
+                            self.inner_cross_attn,
                             q,
-                            kv if self.attn_type != "criss-cross" else cc_kv,
+                            kv_input,
+                            use_reentrant=False,
                             **kwargs,
                         )
                     else:
-                        if self.attn_type == "criss-cross":
-                            cc_context = self.inner_criss_cross_attn(cc_q, kv, **kwargs)
-                        context = torch.utils.checkpoint.checkpoint(
-                            self.inner_cross_attn,
-                            q,
-                            kv if self.attn_type != "criss-cross" else cc_kv,
-                        )
+                        context = self.inner_cross_attn(q, kv_input, **kwargs)
                 else:
                     context = self._update_kvcache_attention(q, kv, inference_params)
             else:
@@ -983,9 +938,7 @@ class MHA(nn.Module):
                 qkv = torch.cat(
                     [
                         q.unsqueeze(2),
-                        kv.repeat_interleave(
-                            self.num_heads // self.num_heads_kv, dim=3
-                        ),
+                        kv.repeat_interleave(self.num_heads // self.num_heads_kv, dim=3),
                     ],
                     dim=2,
                 )

@@ -17,60 +17,43 @@ a full suite of fast:
 - flash-adasplash,
 - flash criss-cross attention.
 
-Just pip install it with conda or with uv, have a compatible GPU, and it should work.
-
-installs in 1 sec with no complex steps.
-
 ## Installation
 
-You need to use Python 3.10+.
-
-There are several alternative options to install simpler_flash:
-
-1. Install the latest release of `simpler_flash` from [PyPI][]:
+The standard PyTorch backend supports Python 3.10–3.15 on CPU, Apple MPS and CUDA.
+Install from PyPI in a uv project with:
 
 ```bash
-pip install simpler_flash
+uv add simpler-flash
 ```
 
-In some old GPUs, you might need to use a lower block dimension. For now, it needs to be updated directly in the source code, e.g., by setting MAX_BLOCK_SIZE=64 instead of 128. It will reduce your max head size to 64
+For the experimental Triton kernels on Linux with a compatible NVIDIA GPU, use
+`uv add 'simpler-flash[flash]'`. The PyTorch version determines the compatible
+Triton version. Use `attn_type="normal"` for the portable backend.
+
+To test a checkout, run `uv run --with pytest pytest -ra`. The tests use synthetic
+data and skip unavailable accelerators. Add `--extra flash` before `--with` on a
+CUDA machine to exercise the optional kernels.
 
 ## Usage
 
 ```python
-
+import torch
 from simpler_flash import FlashTransformer
 
-
-self.transformer = FlashTransformer(
-    d_model=1024,
-    nhead=16,
-    nlayers=12,
-    dropout=0.1,
-    attn_dropout=0.1 # only works with regular flash attn
-    cross_attn=False, # else does cross attn too
-    cross_dim=512, # if the cross attention is on another emb dim
-    mlp_ratio=4, # classic
+transformer = FlashTransformer(
+    d_model=64,
+    nhead=4,
+    nlayers=2,
     attn_type="normal",
-        - "flash": Use flash attention's v2 triton's implementation (older)
-        - "normal": Use pytorch's MHA attention (can be flash in some cases) (newer).
-        - "hyper": Use HyperAttention.
-        - "criss-cross": Use Criss-Cross attention (the fastest attention available), !! Please cite the scPRINT-2 paper if using it !!
-        - "softpick": Use SoftPick attention.
-        - "flash-softpick": Use efficient softpick attention
-    num_heads_kv=4, # option to do Grouped Attention
-    checkpointing=True, # option to use checkpointing
-    prenorm=True, # option to use prenorm
-    drop_path_rate=0.1, # option to use drop path
-    sketcher_size=32, # for criss-cross, the number of sketching embeddings
-    sketcher_dim=256, # for criss-cross, the dimension of the sketching embeddings
+    checkpointing=True,
 )
-
-transformer_output = self.transformer(
-    encoding,
-    return_qkv=get_attention_layer, #option to get the q,k,v matrices (to extract attention scores for example)
-    bias=bias if do_bias else None, # option to add attention bias
-    bias_layer=list(range(self.nlayers - 1)), # option to add attention bias to specific layers
-
-)
+encoding = torch.randn(2, 16, 64)
+output, qkv = transformer(encoding, return_qkv=[1])
 ```
+
+Use `mask_zeros` to pass a boolean tensor of shape `(batch, sequence)` where
+`True` keeps a key. For normal and SoftPick attention, `bias` can be a shared
+matrix or one matrix per batch item or head. Select the layers with `bias_layer`.
+
+Other attention modes include `softpick`, `criss-cross`, `flash`, `flash-softpick`
+and `hyper`. For criss-cross attention please cite the scPRINT-2 paper.
