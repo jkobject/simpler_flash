@@ -1,45 +1,31 @@
-name: Upload Python Package
-
+name: Publish 1.4.0
 on:
   push:
-    # Sequence of patterns matched against refs/tags
-    tags:
-      - "*" # Push events to matching v*, i.e. v1.0, v20.15.10
-
-  # Allows you to run this workflow manually from the Actions tab
-  workflow_dispatch:
+    branches: ["agent/release-1.4.0"]
 
 jobs:
-  release:
-    name: Create Release
+  publish:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
         with:
-          # by default, it uses a depth of 1
-          # this fetches all history so that we can read each commit
-          fetch-depth: 0
-      - name: Generate Changelog
-        run: .github/release_message.sh > release_message.md
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: release_message.md
-
-  deploy:
-    needs: release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v6
+          ref: "26033ab8b0b1442834a4ba4dcfcf8b778ef0a5a3"
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.15"
-      - run: uv build
+          python-version: "3.13"
+      - name: Check release commit and build
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)"
+          python -c "import tomllib; assert tomllib.load(open('pyproject.toml', 'rb'))['project']['version'] == '1.4.0'"
+          uv build
       - name: Publish to PyPI
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.POETRY_TOKEN }}
         run: uv publish
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: "Python 3.10–3.15 support with CPU and Apple GPU tests, fewer runtime dependencies and fixes to evaluation dropout and checkpointed masks. SoftPick now attends over positions within each head. Predictions from earlier SoftPick checkpoints may change."
+        run: gh release create "1.4.0" --target "26033ab8b0b1442834a4ba4dcfcf8b778ef0a5a3" --title "1.4.0" --notes "$NOTES"
